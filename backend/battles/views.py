@@ -1,67 +1,113 @@
+import datetime
 import stripe
 
 from django.conf import settings
-from django.db import transaction
-from django.db.models import (
-    F, FloatField, ExpressionWrapper, Case, When, Count, Q
-)
+from django.db import transaction, IntegrityError
+from django.db.models import F, FloatField, ExpressionWrapper, Case, When, Count, Q
 from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
+from django.utils import timezone
+from django.utils.timezone import localtime
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import IsAuthenticated, AllowAny
 
 from .models import Battle, Vote, ReasonTag, User
+from .permissions import IsPremium
+from .utils import current_daily_window, DAILY_LIMIT
 
-
-# Stripe 初期化
 stripe.api_key = getattr(settings, "STRIPE_SECRET_KEY", None)
 
 
+# =========================
+# Battles
+# =========================
+
 class RecommendBattleView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        battle = Battle.objects.order_by('?').first()
-        if not battle:
-            return Response({"detail": "No battle found"}, status=404)
+        user = request.user
 
-        return Response({
-            "id": battle.id,
-            "title": battle.title,
-            "option_a": battle.option_a_text,
-            "option_b": battle.option_b_text,
-        })
+        # 1) デイリー上限チェック（JST 4:00区切り）
+        start, end = current_daily_window()
+        today_votes = Vote.objects.filter(
+            user=user,
+            created_at__gte=start,
+            created_at__lt=end,
+        ).count()
+
+        if today_votes >= DAILY_LIMIT:
+            return Response(
+                {
+                    "code": "DAILY_LIMIT",
+                    "detail": "Daily limit reached",
+                    "limit": DAILY_LIMIT,
+                    "reset_at": end.isoformat(),
+                },
+                status=429,
+            )
+
+        # 2) 未投票の battle を1件返す
+        voted_ids = Vote.objects.filter(user=user).values_list("battle_id", flat=True)
+        battle = Battle.objects.exclude(id__in=voted_ids).order_by("?").first()
+
+        if not battle:
+            return Response(
+                {"code": "NO_BATTLE_LEFT", "detail": "No battle left to recommend"},
+                status=404,
+            )
+
+        return Response(
+            {
+                "id": battle.id,
+                "title": battle.title,
+                "option_a": battle.option_a_text,
+                "option_b": battle.option_b_text,
+            },
+            status=200,
+        )
 
 
 class VoteView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     @transaction.atomic
     def post(self, request):
         battle_id = request.data.get("battle_id")
         choice = request.data.get("choice")
-        reason_tag_id = request.data.get("reason_tag_id")  # 任意
+        reason_tag_id = request.data.get("reason_tag_id")
 
         if not battle_id:
             return Response({"detail": "battle_id is required"}, status=400)
         if choice not in ["A", "B"]:
             return Response({"detail": "Invalid choice (A or B)"}, status=400)
 
-        battle = Battle.objects.get(id=battle_id)
+        try:
+            battle = Battle.objects.get(id=battle_id)
+        except Battle.DoesNotExist:
+            return Response({"detail": "Battle not found"}, status=404)
 
         reason_tag = None
         if reason_tag_id:
-            reason_tag = ReasonTag.objects.get(id=reason_tag_id)
+            try:
+                reason_tag = ReasonTag.objects.get(id=reason_tag_id)
+            except ReasonTag.DoesNotExist:
+                return Response({"detail": "ReasonTag not found"}, status=404)
 
-        Vote.objects.create(
-            battle=battle,
-            choice=choice,
-            reason_tag=reason_tag,
-            user=request.user if getattr(request, "user", None) and request.user.is_authenticated else None,
-        )
+        # 二重投票防止（Unique制約がある想定）
+        try:
+            vote = Vote.objects.create(
+                battle=battle,
+                choice=choice,
+                reason_tag=reason_tag,
+                user=request.user,
+            )
+        except IntegrityError:
+            return Response({"detail": "You already voted for this battle"}, status=409)
 
+        # 票加算
         if choice == "A":
             Battle.objects.filter(id=battle.id).update(
                 votes_a=F("votes_a") + 1,
@@ -73,6 +119,33 @@ class VoteView(APIView):
                 votes_total=F("votes_total") + 1
             )
 
+        # 後付け理由をするなら vote_id を返す
+        return Response({"status": "ok", "vote_id": vote.id})
+
+
+class VoteReasonUpdateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, vote_id):
+        reason_tag_id = request.data.get("reason_tag_id")
+        if not reason_tag_id:
+            return Response({"detail": "reason_tag_id is required"}, status=400)
+
+        try:
+            vote = Vote.objects.get(id=vote_id)
+        except Vote.DoesNotExist:
+            return Response({"detail": "Vote not found"}, status=404)
+
+        if vote.user_id != request.user.id:
+            return Response({"detail": "Forbidden"}, status=403)
+
+        try:
+            tag = ReasonTag.objects.get(id=reason_tag_id)
+        except ReasonTag.DoesNotExist:
+            return Response({"detail": "ReasonTag not found"}, status=404)
+
+        vote.reason_tag = tag
+        vote.save(update_fields=["reason_tag"])
         return Response({"status": "ok"})
 
 
@@ -80,9 +153,11 @@ class BattleResultView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, battle_id):
-        battle = Battle.objects.get(id=battle_id)
+        try:
+            battle = Battle.objects.get(id=battle_id)
+        except Battle.DoesNotExist:
+            return Response({"detail": "Battle not found"}, status=404)
 
-        # 理由タグ分布（無料でも見える簡易版）
         reasons = (
             Vote.objects
             .filter(battle_id=battle_id, reason_tag__isnull=False)
@@ -135,21 +210,15 @@ class RankingView(APIView):
         return Response(data)
 
 
-# ====== Premium Analytics（開発用：user_idで判定） ======
+# =========================
+# Premium Analytics
+# =========================
 
 class BattleAnalyticsView(APIView):
-    permission_classes = [AllowAny]  # 開発用（後で認証必須に戻す）
+    permission_classes = [IsAuthenticated, IsPremium]
 
     def get(self, request, battle_id):
-        # 開発用：user_id をクエリで受け取る（例 ?user_id=1）
-        user_id = request.GET.get("user_id")
-        if not user_id:
-            return Response({"detail": "user_id is required (e.g. ?user_id=1)"}, status=400)
-
-        user = User.objects.get(id=int(user_id))
-        if user.plan != "premium":
-            return Response({"detail": "Premium only"}, status=403)
-
+        user = request.user
         qs = Vote.objects.filter(battle_id=battle_id)
 
         total = qs.count()
@@ -157,78 +226,73 @@ class BattleAnalyticsView(APIView):
         b = qs.filter(choice="B").count()
         winrate_a = (a / total) if total else 0
 
-        # ① A派 / B派 の理由ランキング（分ける）
         reasons_a = (
             qs.filter(choice="A", reason_tag__isnull=False)
-              .values("reason_tag__name")
-              .annotate(count=Count("id"))
-              .order_by("-count")
+            .values("reason_tag__name")
+            .annotate(count=Count("id"))
+            .order_by("-count")
         )
         reasons_b = (
             qs.filter(choice="B", reason_tag__isnull=False)
-              .values("reason_tag__name")
-              .annotate(count=Count("id"))
-              .order_by("-count")
+            .values("reason_tag__name")
+            .annotate(count=Count("id"))
+            .order_by("-count")
         )
 
-        # ② 理由タグごとの相関：A率（A votes / total）
         sort = request.GET.get("sort", "popular")  # popular | a_bias | b_bias
 
         by_reason_corr = (
             qs.filter(reason_tag__isnull=False)
-              .values("reason_tag__name")
-              .annotate(
-                  total=Count("id"),
-                  a_count=Count("id", filter=Q(choice="A")),
-                  b_count=Count("id", filter=Q(choice="B")),
-              )
-              .annotate(
-                  a_rate=ExpressionWrapper(
-                      Case(
-                          When(total=0, then=0.0),
-                          default=F("a_count") * 1.0 / F("total"),
-                          output_field=FloatField(),
-                      ),
-                      output_field=FloatField(),
-                  )
-              )
+            .values("reason_tag__name")
+            .annotate(
+                total=Count("id"),
+                a_count=Count("id", filter=Q(choice="A")),
+                b_count=Count("id", filter=Q(choice="B")),
+            )
+            .annotate(
+                a_rate=ExpressionWrapper(
+                    Case(
+                        When(total=0, then=0.0),
+                        default=F("a_count") * 1.0 / F("total"),
+                        output_field=FloatField(),
+                    ),
+                    output_field=FloatField(),
+                )
+            )
         )
 
         if sort == "a_bias":
             by_reason_corr = by_reason_corr.order_by("-a_rate", "-total")
         elif sort == "b_bias":
             by_reason_corr = by_reason_corr.order_by("a_rate", "-total")
-        else:  # popular
+        else:
             by_reason_corr = by_reason_corr.order_by("-total")
 
         return Response({
             "battle_id": battle_id,
-            "viewer_user_id": int(user_id),
+            "viewer_user_id": user.id,
+            "viewer_plan": getattr(user, "plan", "free"),
             "votes": {"A": a, "B": b, "total": total},
             "winrate_a": winrate_a,
-            "reasons": {
-                "A": list(reasons_a),
-                "B": list(reasons_b),
-            },
+            "reasons": {"A": list(reasons_a), "B": list(reasons_b)},
             "reason_correlation": list(by_reason_corr),
         })
 
 
-# ====== Billing（Stripe Checkout + Webhook） ======
+# =========================
+# Stripe
+# =========================
 
 class CreateCheckoutSessionView(APIView):
-    permission_classes = [AllowAny]  # まずはテスト優先。後で認証必須に戻す
+    permission_classes = [IsAuthenticated]
 
     def post(self, request):
         if not getattr(settings, "STRIPE_SECRET_KEY", None):
             return Response({"detail": "STRIPE_SECRET_KEY is not set"}, status=500)
 
-        user_id = request.data.get("user_id")
-        email = request.data.get("email", "test@example.com")
-        if not user_id:
-            return Response({"detail": "user_id is required"}, status=400)
+        user = request.user
+        email = getattr(user, "email", "") or request.data.get("email") or "test@example.com"
 
-        # ※本番はPriceをStripe側で作って price_id を使うのがベター
         session = stripe.checkout.Session.create(
             mode="subscription",
             payment_method_types=["card"],
@@ -244,7 +308,7 @@ class CreateCheckoutSessionView(APIView):
             success_url="http://localhost:3000/success",
             cancel_url="http://localhost:3000/cancel",
             customer_email=email,
-            metadata={"user_id": str(user_id)},
+            metadata={"user_id": str(user.id)},
         )
 
         return Response({"checkout_url": session.url})
@@ -268,13 +332,162 @@ def stripe_webhook(request):
     except Exception:
         return HttpResponse(status=400)
 
-    if event["type"] == "checkout.session.completed":
-        session = event["data"]["object"]
-        user_id = session.get("metadata", {}).get("user_id")
+    etype = event["type"]
+    obj = event["data"]["object"]
+
+    def set_user_by_subscription(sub):
+        customer_id = sub.get("customer")
+        sub_id = sub.get("id")
+        status = sub.get("status")  # active, trialing, past_due, canceled...
+        current_period_end = sub.get("current_period_end")
+
+        if not customer_id:
+            return
+
+        user = User.objects.filter(stripe_customer_id=customer_id).first()
+        if not user:
+            return
+
+        is_active = status in ("active", "trialing")
+
+        expires_at = None
+        if current_period_end:
+            expires_at = timezone.make_aware(datetime.datetime.fromtimestamp(current_period_end))
+
+        user.stripe_subscription_id = sub_id
+        user.plan_expires_at = expires_at
+        user.plan = "premium" if is_active else "free"
+        user.save()
+
+    # checkout完了：metadata.user_id で紐付け保存
+    if etype == "checkout.session.completed":
+        session = obj
+        user_id = (session.get("metadata") or {}).get("user_id")
+        customer_id = session.get("customer")
+        subscription_id = session.get("subscription")
+
         if user_id:
-            user = User.objects.get(id=int(user_id))
-            user.plan = "premium"
+            user = User.objects.filter(id=int(user_id)).first()
+            if user:
+                if customer_id:
+                    user.stripe_customer_id = customer_id
+                if subscription_id:
+                    user.stripe_subscription_id = subscription_id
+                user.plan = "premium"
+                user.save()
+
+    elif etype in ("customer.subscription.created", "customer.subscription.updated"):
+        set_user_by_subscription(obj)
+
+    elif etype == "customer.subscription.deleted":
+        customer_id = obj.get("customer")
+        user = User.objects.filter(stripe_customer_id=customer_id).first()
+        if user:
+            user.plan = "free"
+            user.plan_expires_at = None
+            user.stripe_subscription_id = None
             user.save()
 
     return HttpResponse(status=200)
 
+
+# =========================
+# Lists / Me
+# =========================
+
+class ReasonTagListView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        qs = ReasonTag.objects.all().order_by("id")
+        return Response([{"id": t.id, "name": t.name} for t in qs])
+
+
+class MeSummaryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        qs = Vote.objects.filter(user=user)
+
+        total = qs.count()
+        a = qs.filter(choice="A").count()
+        b = qs.filter(choice="B").count()
+
+        reasons = (
+            qs.filter(reason_tag__isnull=False)
+            .values("reason_tag__name")
+            .annotate(count=Count("id"))
+            .order_by("-count")
+        )
+
+        return Response({
+            "votes": {
+                "total": total,
+                "A": a,
+                "B": b,
+                "a_rate": (a / total) if total else 0,
+            },
+            "top_reasons": list(reasons[:10]),
+        })
+
+
+class MyVotesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        limit = int(request.GET.get("limit", 50))
+        limit = max(1, min(limit, 200))
+
+        qs = (
+            Vote.objects
+            .select_related("battle", "battle__category", "reason_tag")
+            .filter(user=user)
+            .order_by("-created_at")[:limit]
+        )
+
+        data = []
+        for v in qs:
+            data.append({
+                "id": v.id,
+                "battle_id": v.battle.id,
+                "battle_title": v.battle.title,
+                "category": v.battle.category.name if v.battle.category_id else None,
+                "choice": v.choice,
+                "reason_tag": v.reason_tag.name if v.reason_tag_id else None,
+                "created_at": localtime(v.created_at).isoformat(),
+            })
+
+        return Response({"items": data})
+
+
+class MyAnalyticsView(APIView):
+    permission_classes = [IsAuthenticated, IsPremium]
+
+    def get(self, request):
+        user = request.user
+        qs = Vote.objects.filter(user=user)
+
+        total = qs.count()
+        a = qs.filter(choice="A").count()
+        b = qs.filter(choice="B").count()
+
+        reasons = (
+            qs.filter(reason_tag__isnull=False)
+            .values("reason_tag__name")
+            .annotate(count=Count("id"))
+            .order_by("-count")
+        )
+
+        return Response({
+            "viewer_user_id": user.id,
+            "viewer_plan": getattr(user, "plan", "free"),
+            "votes": {
+                "total": total,
+                "A": a,
+                "B": b,
+                "a_rate": (a / total) if total else 0,
+            },
+            "top_reasons": list(reasons[:20]),
+        })
