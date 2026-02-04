@@ -16,6 +16,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from .models import Battle, Vote, ReasonTag, User
 from .permissions import IsPremium
 from .utils import current_daily_window, DAILY_LIMIT
+from .recommendation import get_unvoted_battle  # ✅ Recommend ロジック唯一の入口
 
 stripe.api_key = getattr(settings, "STRIPE_SECRET_KEY", None)
 
@@ -49,9 +50,8 @@ class RecommendBattleView(APIView):
                 status=429,
             )
 
-        # 2) 未投票の battle を1件返す
-        voted_ids = Vote.objects.filter(user=user).values_list("battle_id", flat=True)
-        battle = Battle.objects.exclude(id__in=voted_ids).order_by("?").first()
+        # 2) 未投票 Battle を1件取得（ロジックは recommendation.py に集約）
+        battle = get_unvoted_battle(user)
 
         if not battle:
             return Response(
@@ -75,6 +75,26 @@ class VoteView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        user = request.user
+
+        # ✅ Vote API 直叩きでも Daily Limit を回避できないようにここでもチェック
+        start, end = current_daily_window()
+        today_votes = Vote.objects.filter(
+            user=user,
+            created_at__gte=start,
+            created_at__lt=end,
+        ).count()
+        if today_votes >= DAILY_LIMIT:
+            return Response(
+                {
+                    "code": "DAILY_LIMIT",
+                    "detail": "Daily limit reached",
+                    "limit": DAILY_LIMIT,
+                    "reset_at": end.isoformat(),
+                },
+                status=429,
+            )
+
         battle_id = request.data.get("battle_id")
         choice = request.data.get("choice")
         reason_tag_id = request.data.get("reason_tag_id")
@@ -96,13 +116,13 @@ class VoteView(APIView):
             except ReasonTag.DoesNotExist:
                 return Response({"detail": "ReasonTag not found"}, status=404)
 
-        # 二重投票防止（Unique制約がある想定）
+        # 二重投票防止（DB Unique 制約を信頼）
         try:
             vote = Vote.objects.create(
                 battle=battle,
                 choice=choice,
                 reason_tag=reason_tag,
-                user=request.user,
+                user=user,
             )
         except IntegrityError:
             return Response({"detail": "You already voted for this battle"}, status=409)
@@ -131,13 +151,11 @@ class VoteReasonUpdateView(APIView):
         if not reason_tag_id:
             return Response({"detail": "reason_tag_id is required"}, status=400)
 
+        # ✅ 自分の vote 以外は取得段階で弾く（情報漏えい & 分岐漏れ防止）
         try:
-            vote = Vote.objects.get(id=vote_id)
+            vote = Vote.objects.get(id=vote_id, user=request.user)
         except Vote.DoesNotExist:
             return Response({"detail": "Vote not found"}, status=404)
-
-        if vote.user_id != request.user.id:
-            return Response({"detail": "Forbidden"}, status=403)
 
         try:
             tag = ReasonTag.objects.get(id=reason_tag_id)

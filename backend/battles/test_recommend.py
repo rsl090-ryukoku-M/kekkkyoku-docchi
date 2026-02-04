@@ -5,9 +5,21 @@ from battles.models import Battle, Vote, Category
 from battles.utils import DAILY_LIMIT
 
 
-def create_battle(*, title="t", a="A", b="B"):
+def create_category(*, name="test", slug="test"):
+    # slug が unique の想定でも衝突しにくいように name/slug を分けて作れる形にする
+    return Category.objects.create(name=name, slug=slug)
+
+
+def create_battle(*, title="t", a="A", b="B", category=None):
+    """
+    Battle.category は NOT NULL 前提なので、必ず category を用意して作る。
+    """
+    if category is None:
+        category = create_category(name=f"cat-{title}", slug=f"cat-{title}")
+
     return Battle.objects.create(
         title=title,
+        category=category,
         option_a_text=a,
         option_b_text=b,
     )
@@ -65,16 +77,3 @@ def test_recommend_returns_429_when_daily_limit_reached(client):
     assert body["code"] == "DAILY_LIMIT"
     assert body["limit"] == DAILY_LIMIT
     assert "reset_at" in body
-
-def create_battle(*, title="t", a="A", b="B", category=None):
-    if category is None:
-        category = Category.objects.create(
-            name="test",
-            slug=f"cat-{title}",  # unique 回避
-        )
-    return Battle.objects.create(
-        title=title,
-        category=category,
-        option_a_text=a,
-        option_b_text=b,
-    )
