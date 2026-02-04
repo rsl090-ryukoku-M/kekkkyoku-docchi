@@ -1,0 +1,16 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.0.2, pluggy-1.6.0
+django: version: 6.0.1, settings: config.settings (from ini)
+rootdir: /home/rsl/workspace/kekkyoku-docchi/backend
+configfile: pytest.ini
+plugins: django-4.11.1
+collected 15 items
+
+battles/test_recommend.py ...                                            [ 20%]
+battles/test_recommend_auth.py .                                         [ 26%]
+battles/test_recommend_daily_window.py ......                            [ 66%]
+battles/test_recommend_response_shape.py ...                             [ 86%]
+battles/test_recommend_structure.py .                                    [ 93%]
+battles/test_testfile_structure.py .                                     [100%]
+
+============================= 15 passed in 10.32s ==============================
